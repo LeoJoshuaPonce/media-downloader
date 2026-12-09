@@ -4,10 +4,10 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-DL_SCRIPT="$SCRIPT_DIR/dl.ps1"
+DL_SCRIPT="$SCRIPT_DIR/dl.py"
 
 if [ ! -f "$DL_SCRIPT" ]; then
-    echo "Error: dl.ps1 not found next to install-termux.sh." >&2
+    echo "Error: dl.py not found next to install-termux.sh." >&2
     exit 1
 fi
 
@@ -16,19 +16,16 @@ if [ ! -d "$HOME/storage" ]; then
     termux-setup-storage || true
 fi
 
-echo "Installing dependencies..."
+echo "Installing dependencies (python, ffmpeg, yt-dlp)..."
 pkg update -y
-for tool in yt-dlp ffmpeg; do
-    if ! command -v "$tool" >/dev/null 2>&1; then
-        pkg install -y "$tool"
+for pkg_name in python ffmpeg; do
+    if ! command -v "$pkg_name" >/dev/null 2>&1; then
+        pkg install -y "$pkg_name"
     fi
 done
 
-if ! command -v pwsh >/dev/null 2>&1; then
-    if ! pkg install -y powershell 2>/dev/null; then
-        pkg install -y tur-repo
-        pkg install -y powershell
-    fi
+if ! command -v yt-dlp >/dev/null 2>&1; then
+    python3 -m pip install --upgrade yt-dlp
 fi
 
 SHORTCUT_DIR="$HOME/.shortcuts"
@@ -38,7 +35,7 @@ mkdir -p "$SHORTCUT_DIR"
 cat > "$SHORTCUT_FILE" <<EOF
 #!/usr/bin/env bash
 cd "$SCRIPT_DIR" || exit 1
-exec pwsh -NoLogo -File "$SCRIPT_DIR/dl.ps1"
+exec python3 "$DL_SCRIPT"
 EOF
 chmod +x "$SHORTCUT_FILE"
 

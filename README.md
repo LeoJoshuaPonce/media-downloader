@@ -42,8 +42,8 @@ pkg install -y git && git clone https://github.com/LeoJoshuaPonce/media-download
 ```
 This will:
 - Request Android storage access (`termux-setup-storage`)
-- Install `yt-dlp`, `ffmpeg`, and `powershell` (`pwsh`)
-- Create the `~/.shortcuts/Media Downloader` launcher script
+- Install `python`, `ffmpeg`, and `yt-dlp` (via `pip`)
+- Create the `~/.shortcuts/Media Downloader` launcher script (runs `dl.py`)
 
 ### 3. Add the Home Screen Shortcut
 1. Long-press an empty area on your Android home screen → **Widgets**.
@@ -71,7 +71,7 @@ Config and download archives are stored in `~/.mediadl/` (`config.json`, `archiv
 
 ## Usage & Controls
 
-- **Interactive mode:** Launch the shortcut (or run `pwsh ./dl.ps1`) and enter the URL and format (`mp3` or `mp4`). After each session, choose whether to continue downloading or exit.
+- **Interactive mode:** Launch the shortcut (or run `pwsh ./dl.ps1` on Windows / `python3 ./dl.py` on Android) and enter the URL and format (`mp3` or `mp4`). After each session, choose whether to continue downloading or exit.
 - **Cancel mid-download:** Press `C` (or `Ctrl+C`) to stop the current download and automatically delete any partial files.
 - **CLI examples:**
   ```powershell
