@@ -8,8 +8,7 @@
 .EXAMPLE
   ./dl.ps1 -Url "https://www.youtube.com/playlist?list=PL..." -Format mp4 -Metadata -Range 1-5
 .NOTES
-  Controls while downloading:  C (or Ctrl+C) = cancel.
-  Partial files are kept; rerunning the same command resumes them.
+  Controls while downloading:  C (or Ctrl+C) = cancel (deletes partial files).
   Config: ~/.mediadl/config.json   Archives: ~/.mediadl/archive-<format>.txt
 #>
 [CmdletBinding()]
@@ -22,6 +21,7 @@ param(
     [int]$MaxHeight = -1,       # mp4 max resolution; 0 = best available
     [int]$Bitrate = -1,         # mp3 kbps
     [string]$OutDir,
+    [int]$Jobs = -1,            # parallel downloads for playlists (1 = sequential)
     [switch]$Yes                # skip the download confirmation (never skips install prompts)
 )
 
@@ -37,7 +37,7 @@ if (-not (Test-Path $ConfigPath)) {
     $defOut = if ($IsTermux) {
         if (Test-Path "$HOME/storage/downloads") { "$HOME/storage/downloads/media" } else { "$HOME/media" }
     } else { Join-Path $HOME 'Downloads/media' }
-    [ordered]@{ outDir = $defOut; maxHeight = 1080; mp3Bitrate = 192 } |
+    [ordered]@{ outDir = $defOut; maxHeight = 1080; mp3Bitrate = 192; jobs = 3 } |
         ConvertTo-Json | Set-Content -Path $ConfigPath -Encoding utf8
 }
 $cfg = Get-Content $ConfigPath -Raw | ConvertFrom-Json
@@ -53,6 +53,13 @@ function Confirm-Action([string]$Message, [switch]$AllowYes) {
     if ($AllowYes -and $Yes) { return $true }
     $a = Read-Host "$Message [Y/n]"
     return ($a -eq '' -or $a -match '^[yY]')
+}
+
+function Confirm-Continue {
+    if ($Yes -or [Console]::IsInputRedirected) { return $false }
+    Write-Host ''
+    $a = (Read-Host 'Continue downloading? [Y/n]').Trim()
+    return ($a -eq '' -or $a -match '^[yYcC]')
 }
 
 function Update-PathFromSystem {
@@ -107,10 +114,10 @@ function ConvertTo-Double([string]$s) {
 }
 
 # ---------- preview ----------
-function Get-Preview([string]$Target) {
+function Get-Preview([string]$Target, [bool]$IsSingle, [string]$ItemRange) {
     $a = @('-J', '--flat-playlist', '--no-warnings')
-    if ($Single) { $a += '--no-playlist' }
-    if ($Range) { $a += @('--playlist-items', $Range) }
+    if ($IsSingle) { $a += '--no-playlist' }
+    if ($ItemRange) { $a += @('--playlist-items', $ItemRange) }
     $a += $Target
     $raw = & yt-dlp @a 2>&1
     if ($LASTEXITCODE -ne 0) { throw "Could not read URL:`n$($raw -join "`n")" }
@@ -126,22 +133,35 @@ function Format-Duration($sec) {
 }
 
 # ---------- yt-dlp arguments ----------
-function New-DownloadArgs([bool]$IsPlaylist, [string]$TypeDir, [string]$Archive, [int]$Height, [int]$Kbps) {
-    $stem = if ($IsPlaylist) { '%(playlist_title)s/%(playlist_index)03d - %(title)s [%(id)s]' }
+function Get-SafeDirName([string]$Name) {
+    if (-not $Name) { return 'Playlist' }
+    $invalid = [IO.Path]::GetInvalidFileNameChars() + [char[]]@('<','>',':','"','/','\','|','?','*')
+    $sb = [Text.StringBuilder]::new($Name.Length)
+    foreach ($ch in $Name.ToCharArray()) {
+        if ($ch -in $invalid -or [int]$ch -lt 32) { [void]$sb.Append('_') }
+        else { [void]$sb.Append($ch) }
+    }
+    $clean = $sb.ToString().Trim().TrimEnd('.')
+    if ($clean) { $clean } else { 'Playlist' }
+}
+
+function New-DownloadArgs([string]$Fmt, [bool]$IsPlaylist, [string]$TypeDir, [string]$Archive, [int]$Height, [int]$Kbps, [bool]$IsSingle, [string]$ItemRange, [string]$CustomStem, [switch]$NoArchive) {
+    $stem = if ($CustomStem) { $CustomStem }
+            elseif ($IsPlaylist) { '%(playlist_title)s/%(playlist_index)03d - %(title)s [%(id)s]' }
             else { '%(title)s [%(id)s]' }
 
     $a = @(
         '--newline', '--progress', '--no-warnings', '--no-simulate', '--ignore-errors',
         '--windows-filenames',
-        '--download-archive', $Archive,
         '-P', $TypeDir,
         '-o', "$stem.%(ext)s",
         '--progress-template', 'download:@@%(info.playlist_index)s|%(info.n_entries)s|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(info.title).60s',
         '--progress-template', 'postprocess:##%(info.title).60s',
-        '--print', 'after_move:DONE|%(filepath)s'
+        '--print', 'after_move:DONE|%(extractor_key)s|%(id)s|%(filepath)s'
     )
+    if (-not $NoArchive -and $Archive) { $a += @('--download-archive', $Archive) }
 
-    if ($Format -eq 'mp3') {
+    if ($Fmt -eq 'mp3') {
         $a += @('-f', 'bestaudio/best', '-x', '--audio-format', 'mp3', '--audio-quality', "${Kbps}K")
     } else {
         $sort = if ($Height -gt 0) { "res:$Height,ext:mp4:m4a" } else { 'ext:mp4:m4a' }
@@ -153,8 +173,8 @@ function New-DownloadArgs([bool]$IsPlaylist, [string]$TypeDir, [string]$Archive,
                 '--write-info-json', '--write-description',
                 '-o', "infojson:_meta/$stem", '-o', "description:_meta/$stem")
     }
-    if ($Single) { $a += '--no-playlist' }
-    if ($Range) { $a += @('--playlist-items', $Range) }
+    if ($IsSingle) { $a += '--no-playlist' }
+    if ($ItemRange) { $a += @('--playlist-items', $ItemRange) }
     $a
 }
 
@@ -169,7 +189,13 @@ function Invoke-YtDlp([string[]]$ArgList, [string]$Target) {
     $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
     $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
 
-    $st = @{ Done = 0; Errors = [System.Collections.Generic.List[string]]::new(); Cancelled = $false }
+    $pathCmp = if ($IsWindows) { [StringComparer]::OrdinalIgnoreCase } else { [StringComparer]::Ordinal }
+    $st = @{
+        Done      = 0
+        Completed = [System.Collections.Generic.HashSet[string]]::new($pathCmp)
+        Errors    = [System.Collections.Generic.List[string]]::new()
+        Cancelled = $false
+    }
 
     $canKey = -not [Console]::IsInputRedirected
     $oldCtrlC = $false
@@ -230,70 +256,346 @@ function Read-OutLine([string]$l, [hashtable]$st) {
     }
     elseif ($l.StartsWith('DONE|')) {
         $st.Done++
+        $parts = $l.Substring(5).Split('|', 3)
+        $donePath = if ($parts.Count -eq 3) { $parts[2].Trim() } else { $l.Substring(5).Trim() }
+        if ($donePath) {
+            $item = Get-Item -LiteralPath $donePath -ErrorAction SilentlyContinue
+            $full = if ($item) { $item.FullName } else { [IO.Path]::GetFullPath($donePath) }
+            [void]$st.Completed.Add($full)
+        }
         Clear-Line
-        Write-Host ('[OK] ' + (Split-Path -Leaf $l.Substring(5))) -ForegroundColor Green
+        Write-Host ('[OK] ' + (Split-Path -Leaf $donePath)) -ForegroundColor Green
     }
 }
 
-# ---------- main ----------
-if (-not $Url) { $Url = Read-Host 'URL' }
-if (-not $Url) { throw 'A URL is required.' }
-if (-not $Format) {
-    $f = (Read-Host 'Format (mp3/mp4) [mp4]').Trim().ToLower()
-    $Format = if ($f) { $f } else { 'mp4' }
+function Write-ParallelStatus([System.Collections.Generic.List[hashtable]]$Active, [int]$DoneCount, [int]$TotalCount) {
+    $parts = foreach ($w in $Active) {
+        "#$($w.Item.Index): $($w.Status)"
+    }
+    $line = "[{0}/{1} done | {2} active]  {3}" -f $DoneCount, $TotalCount, $Active.Count, ($parts -join ' | ')
+    $max = Get-LineWidth
+    if ($line.Length -gt $max) { $line = $line.Substring(0, $max) }
+    Write-Host ("`r" + $line.PadRight($max)) -NoNewline
 }
-if ($Format -notin 'mp3', 'mp4') { throw "Unsupported format '$Format'. Use mp3 or mp4." }
 
+function Invoke-YtDlpParallel(
+    [object[]]$Items,
+    [string]$PlaylistDir,
+    [string]$TargetUrl,
+    [string]$Fmt,
+    [string]$TypeDir,
+    [string]$Archive,
+    [int]$Height,
+    [int]$Kbps,
+    [int]$MaxJobs
+) {
+    $ytExe = (Get-Command yt-dlp).Source
+    $pathCmp = if ($IsWindows) { [StringComparer]::OrdinalIgnoreCase } else { [StringComparer]::Ordinal }
+    $st = @{
+        Done      = 0
+        Completed = [System.Collections.Generic.HashSet[string]]::new($pathCmp)
+        Errors    = [System.Collections.Generic.List[string]]::new()
+        Cancelled = $false
+    }
+
+    $queue = [System.Collections.Generic.Queue[object]]::new()
+    foreach ($it in $Items) { $queue.Enqueue($it) }
+    $active = [System.Collections.Generic.List[hashtable]]::new()
+
+    $canKey = -not [Console]::IsInputRedirected
+    $oldCtrlC = $false
+    if ($canKey) { try { $oldCtrlC = [Console]::TreatControlCAsInput; [Console]::TreatControlCAsInput = $true } catch { $canKey = $false } }
+
+    $lastDraw = [DateTime]::MinValue
+    try {
+        Write-Host ("Downloading {0} item(s) with {1} parallel workers. Press C to cancel." -f $Items.Count, $MaxJobs) -ForegroundColor DarkGray
+
+        while ($queue.Count -gt 0 -or $active.Count -gt 0) {
+            while ($active.Count -lt $MaxJobs -and $queue.Count -gt 0 -and -not $st.Cancelled) {
+                $item = $queue.Dequeue()
+                $stem = "$PlaylistDir/$($item.Index.ToString('000')) - %(title)s [%(id)s]"
+                $argList = if ($item.Url) {
+                    New-DownloadArgs $Fmt $true $TypeDir $Archive $Height $Kbps $true '' $stem -NoArchive
+                } else {
+                    New-DownloadArgs $Fmt $true $TypeDir $Archive $Height $Kbps $false "$($item.Index)" '' -NoArchive
+                }
+                $tgt = if ($item.Url) { $item.Url } else { $TargetUrl }
+
+                $psi = [Diagnostics.ProcessStartInfo]::new($ytExe)
+                foreach ($x in ($argList + $tgt)) { $psi.ArgumentList.Add($x) }
+                $psi.RedirectStandardOutput = $true
+                $psi.RedirectStandardError = $true
+                $psi.UseShellExecute = $false
+                $psi.CreateNoWindow = $true
+                $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+                $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
+
+                $p = [Diagnostics.Process]::Start($psi)
+                $active.Add(@{
+                    Process = $p
+                    OutTask = $p.StandardOutput.ReadLineAsync()
+                    OutOpen = $true
+                    ErrTask = $p.StandardError.ReadLineAsync()
+                    ErrOpen = $true
+                    Item    = $item
+                    Status  = 'starting'
+                })
+            }
+
+            for ($i = $active.Count - 1; $i -ge 0; $i--) {
+                $w = $active[$i]
+                while ($w.OutOpen -and $w.OutTask.IsCompleted) {
+                    $l = $w.OutTask.Result
+                    if ($null -eq $l) { $w.OutOpen = $false }
+                    else {
+                        if ($l.StartsWith('@@')) {
+                            $f = $l.Substring(2).Split('|', 6)
+                            if ($f.Count -ge 6) {
+                                $pct = $f[2].Trim()
+                                $spd = $f[3].Trim()
+                                $w.Status = if ($spd -and $spd -ne 'N/A') { "$pct ($spd)" } else { $pct }
+                            }
+                        }
+                        elseif ($l.StartsWith('##')) {
+                            $w.Status = 'ffmpeg'
+                        }
+                        elseif ($l.StartsWith('DONE|')) {
+                            $st.Done++
+                            $parts = $l.Substring(5).Split('|', 3)
+                            $extKey = if ($parts.Count -eq 3) { $parts[0].Trim().ToLower() } else { 'youtube' }
+                            $vidId  = if ($parts.Count -eq 3) { $parts[1].Trim() } else { $w.Item.Id }
+                            $donePath = if ($parts.Count -eq 3) { $parts[2].Trim() } else { $l.Substring(5).Trim() }
+                            if ($donePath) {
+                                $fsItem = Get-Item -LiteralPath $donePath -ErrorAction SilentlyContinue
+                                $full = if ($fsItem) { $fsItem.FullName } else { [IO.Path]::GetFullPath($donePath) }
+                                [void]$st.Completed.Add($full)
+                            }
+                            if ($vidId) {
+                                Add-Content -LiteralPath $Archive -Value "$extKey $vidId" -Encoding utf8
+                            }
+                            Clear-Line
+                            Write-Host ('[OK] ' + (Split-Path -Leaf $donePath)) -ForegroundColor Green
+                            $lastDraw = [DateTime]::MinValue
+                        }
+                        $w.OutTask = $w.Process.StandardOutput.ReadLineAsync()
+                    }
+                }
+                while ($w.ErrOpen -and $w.ErrTask.IsCompleted) {
+                    $l = $w.ErrTask.Result
+                    if ($null -eq $l) { $w.ErrOpen = $false }
+                    else {
+                        if ($l -match '^ERROR:') {
+                            $st.Errors.Add($l)
+                            Clear-Line
+                            Write-Host $l -ForegroundColor Red
+                            $lastDraw = [DateTime]::MinValue
+                        }
+                        $w.ErrTask = $w.Process.StandardError.ReadLineAsync()
+                    }
+                }
+                if (-not $w.OutOpen -and -not $w.ErrOpen) {
+                    $w.Process.WaitForExit()
+                    $w.Process.Dispose()
+                    $active.RemoveAt($i)
+                }
+            }
+
+            if ($canKey -and [Console]::KeyAvailable) {
+                $k = [Console]::ReadKey($true)
+                if ($k.Key -eq [ConsoleKey]::C) {
+                    $st.Cancelled = $true
+                    foreach ($w in $active) { try { $w.Process.Kill($true) } catch {} }
+                    break
+                }
+            }
+
+            if ($active.Count -gt 0 -and ([DateTime]::UtcNow - $lastDraw).TotalMilliseconds -ge 120) {
+                Write-ParallelStatus $active $st.Done $Items.Count
+                $lastDraw = [DateTime]::UtcNow
+            }
+            Start-Sleep -Milliseconds 40
+        }
+    }
+    finally {
+        foreach ($w in $active) {
+            try { if ($st.Cancelled) { $w.Process.Kill($true) } } catch {}
+            try { $w.Process.WaitForExit() } catch {}
+            try { $w.Process.Dispose() } catch {}
+        }
+        if ($canKey) { try { [Console]::TreatControlCAsInput = $oldCtrlC } catch {} }
+    }
+    $st
+}
+
+# ---------- main ----------
 Assert-Tools
 
 $outRoot = Resolve-Dir ($OutDir ? $OutDir : $cfg.outDir)
 $height  = $MaxHeight -ge 0 ? $MaxHeight : [int]$cfg.maxHeight
 $kbps    = $Bitrate -ge 0 ? $Bitrate : [int]$cfg.mp3Bitrate
-$typeDir = Join-Path $outRoot $Format
-$archive = Join-Path $DataDir "archive-$Format.txt"
+$cfgJobs = if ($null -ne $cfg.PSObject.Properties['jobs']) { [int]$cfg.jobs } else { 3 }
+$jobs    = [math]::Clamp(($Jobs -gt 0 ? $Jobs : $cfgJobs), 1, 8)
+$lastFormat = if ($Format) { $Format } else { 'mp4' }
 
-Write-Host 'Reading URL...' -ForegroundColor DarkGray
-$info = Get-Preview $Url
-$isPlaylist = ($info._type -eq 'playlist')
-$entries = @(if ($isPlaylist) { $info.entries } else { $info }) | Where-Object { $_ }
-
-# IDs already downloaded in this format
-$known = [System.Collections.Generic.HashSet[string]]::new()
-if (Test-Path $archive) {
-    foreach ($line in Get-Content $archive) {
-        $parts = $line.Trim() -split '\s+'
-        if ($parts.Count -ge 2) { [void]$known.Add($parts[1]) }
+function Remove-PartialDownloads(
+    [string]$RootDir,
+    [System.Collections.Generic.HashSet[string]]$BeforeFiles,
+    [System.Collections.Generic.HashSet[string]]$BeforeDirs,
+    [System.Collections.Generic.HashSet[string]]$Completed
+) {
+    $cmp = if ($IsWindows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+    $strCmp = if ($IsWindows) { [StringComparer]::OrdinalIgnoreCase } else { [StringComparer]::Ordinal }
+    $metaRoot = Join-Path (Get-Item -LiteralPath $RootDir).FullName '_meta'
+    $completedStems = [System.Collections.Generic.HashSet[string]]::new($strCmp)
+    foreach ($c in $Completed) {
+        [void]$completedStems.Add([IO.Path]::GetFileNameWithoutExtension($c))
     }
+
+    $deleted = 0
+    foreach ($f in Get-ChildItem -LiteralPath $RootDir -Recurse -File -ErrorAction SilentlyContinue) {
+        if ($BeforeFiles.Contains($f.FullName) -or $Completed.Contains($f.FullName)) { continue }
+        if ($f.FullName.StartsWith($metaRoot, $cmp)) {
+            $keepMeta = $false
+            foreach ($stem in $completedStems) {
+                if ($f.Name.StartsWith($stem, $cmp)) { $keepMeta = $true; break }
+            }
+            if ($keepMeta) { continue }
+        }
+        try {
+            Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop
+            $deleted++
+        } catch {}
+    }
+
+    $newDirs = Get-ChildItem -LiteralPath $RootDir -Recurse -Directory -ErrorAction SilentlyContinue |
+        Where-Object { -not $BeforeDirs.Contains($_.FullName) } |
+        Sort-Object { $_.FullName.Length } -Descending
+    foreach ($d in $newDirs) {
+        if (-not (Get-ChildItem -LiteralPath $d.FullName -Force -ErrorAction SilentlyContinue)) {
+            Remove-Item -LiteralPath $d.FullName -Force -ErrorAction SilentlyContinue
+        }
+    }
+    $deleted
 }
 
-$have = @($entries | Where-Object { $known.Contains([string]$_.id) }).Count
-$new = $entries.Count - $have
+function Invoke-DownloadSession([string]$TargetUrl, [string]$TargetFormat, [string]$ItemRange, [bool]$IsSingle) {
+    if (-not $TargetUrl) { $TargetUrl = (Read-Host 'URL').Trim() }
+    if (-not $TargetUrl) { throw 'A URL is required.' }
+    if (-not $TargetFormat) {
+        $f = (Read-Host "Format (mp3/mp4) [$script:lastFormat]").Trim().ToLower()
+        $TargetFormat = if ($f) { $f } else { $script:lastFormat }
+    }
+    if ($TargetFormat -notin 'mp3', 'mp4') { throw "Unsupported format '$TargetFormat'. Use mp3 or mp4." }
+    $script:lastFormat = $TargetFormat
 
-Write-Host ''
-Write-Host ("{0}: {1}" -f ($isPlaylist ? 'Playlist' : 'Video'), $info.title) -ForegroundColor Cyan
-$shown = 0
-foreach ($e in $entries) {
-    if ($shown -ge 10) { break }
-    $tag = $known.Contains([string]$e.id) ? '[have]' : '[new] '
-    Write-Host ('  {0} {1}  ({2})' -f $tag, $e.title, (Format-Duration $e.duration))
-    $shown++
+    $typeDir = Join-Path $outRoot $TargetFormat
+    $archive = Join-Path $DataDir "archive-$TargetFormat.txt"
+
+    Write-Host 'Reading URL...' -ForegroundColor DarkGray
+    $info = Get-Preview $TargetUrl $IsSingle $ItemRange
+    $isPlaylist = ($info._type -eq 'playlist')
+    $entries = @(if ($isPlaylist) { $info.entries } else { $info }) | Where-Object { $_ }
+
+    # IDs already downloaded in this format
+    $known = [System.Collections.Generic.HashSet[string]]::new()
+    if (Test-Path $archive) {
+        foreach ($line in Get-Content $archive) {
+            $parts = $line.Trim() -split '\s+'
+            if ($parts.Count -ge 2) { [void]$known.Add($parts[1]) }
+        }
+    }
+
+    $have = @($entries | Where-Object { $known.Contains([string]$_.id) }).Count
+    $new = $entries.Count - $have
+
+    Write-Host ''
+    Write-Host ("{0}: {1}" -f ($isPlaylist ? 'Playlist' : 'Video'), $info.title) -ForegroundColor Cyan
+    $shown = 0
+    foreach ($e in $entries) {
+        if ($shown -ge 10) { break }
+        $tag = $known.Contains([string]$e.id) ? '[have]' : '[new] '
+        Write-Host ('  {0} {1}  ({2})' -f $tag, $e.title, (Format-Duration $e.duration))
+        $shown++
+    }
+    if ($entries.Count -gt $shown) { Write-Host "  ... and $($entries.Count - $shown) more" }
+    $q = $TargetFormat -eq 'mp3' ? "mp3 ${kbps}k" : ($height -gt 0 ? "mp4 up to ${height}p" : 'mp4 best')
+    $jobsNote = if ($isPlaylist -and $new -gt 1 -and $jobs -gt 1) { " | parallel: $jobs" } else { '' }
+    Write-Host ("`n{0} new, {1} already downloaded | {2} | metadata: {3}{4}" -f $new, $have, $q, ($Metadata ? 'yes' : 'no'), $jobsNote)
+    Write-Host "Saving to: $typeDir`n"
+
+    if ($new -eq 0) { Write-Host 'Nothing to download.'; return 0 }
+    if (-not (Confirm-Action "Download $new item(s)?" -AllowYes)) { Write-Host 'Aborted.'; return 0 }
+
+    New-Item -ItemType Directory -Force -Path $typeDir | Out-Null
+    $pathCmp = if ($IsWindows) { [StringComparer]::OrdinalIgnoreCase } else { [StringComparer]::Ordinal }
+    $beforeFiles = [System.Collections.Generic.HashSet[string]]::new($pathCmp)
+    foreach ($f in Get-ChildItem -LiteralPath $typeDir -Recurse -File -ErrorAction SilentlyContinue) {
+        [void]$beforeFiles.Add($f.FullName)
+    }
+    $beforeDirs = [System.Collections.Generic.HashSet[string]]::new($pathCmp)
+    foreach ($d in Get-ChildItem -LiteralPath $typeDir -Recurse -Directory -ErrorAction SilentlyContinue) {
+        [void]$beforeDirs.Add($d.FullName)
+    }
+
+    if ($isPlaylist -and $new -gt 1 -and $jobs -gt 1) {
+        $seenIds = [System.Collections.Generic.HashSet[string]]::new()
+        $toDownload = [System.Collections.Generic.List[object]]::new()
+        $fallbackIdx = 0
+        foreach ($e in $entries) {
+            $fallbackIdx++
+            $id = [string]$e.id
+            if ($known.Contains($id)) { continue }
+            if ($id -and -not $seenIds.Add($id)) { continue }
+            $idx = if ($null -ne $e.playlist_index) { [int]$e.playlist_index } else { $fallbackIdx }
+            $itemUrl = if ($e.webpage_url -and $e.webpage_url -match '^https?://') { $e.webpage_url }
+                       elseif ($e.url -and $e.url -match '^https?://') { $e.url }
+                       else { $null }
+            $toDownload.Add([pscustomobject]@{
+                Index = $idx
+                Id    = $id
+                Title = [string]$e.title
+                Url   = $itemUrl
+            })
+        }
+        $plDir = Get-SafeDirName ([string]$info.title)
+        $r = Invoke-YtDlpParallel $toDownload.ToArray() $plDir $TargetUrl $TargetFormat $typeDir $archive $height $kbps $jobs
+    }
+    else {
+        $ytArgs = New-DownloadArgs $TargetFormat $isPlaylist $typeDir $archive $height $kbps $IsSingle $ItemRange ''
+        $r = Invoke-YtDlp $ytArgs $TargetUrl
+    }
+
+    Clear-Line
+    if ($r.Cancelled) {
+        $deleted = Remove-PartialDownloads $typeDir $beforeFiles $beforeDirs $r.Completed
+        Write-Host ("Cancelled. {0} completed. Deleted {1} partial file(s)." -f $r.Done, $deleted) -ForegroundColor Yellow
+        return 130
+    }
+    Write-Host ("Done: {0} downloaded, {1} skipped (already downloaded), {2} failed." -f $r.Done, $have, $r.Errors.Count)
+    if ($r.Errors.Count -gt 0) { return 1 }
+    return 0
 }
-if ($entries.Count -gt $shown) { Write-Host "  ... and $($entries.Count - $shown) more" }
-$q = $Format -eq 'mp3' ? "mp3 ${kbps}k" : ($height -gt 0 ? "mp4 up to ${height}p" : 'mp4 best')
-Write-Host ("`n{0} new, {1} already downloaded | {2} | metadata: {3}" -f $new, $have, $q, ($Metadata ? 'yes' : 'no'))
-Write-Host "Saving to: $typeDir`n"
 
-if ($new -eq 0) { Write-Host 'Nothing to download.'; exit 0 }
-if (-not (Confirm-Action "Download $new item(s)?" -AllowYes)) { Write-Host 'Aborted.'; exit 0 }
+$sessionUrl    = $Url
+$sessionFormat = $Format
+$sessionRange  = $Range
+$sessionSingle = [bool]$Single
+$exitCode = 0
+do {
+    try {
+        $exitCode = Invoke-DownloadSession $sessionUrl $sessionFormat $sessionRange $sessionSingle
+    }
+    catch {
+        if ($Yes -or [Console]::IsInputRedirected) { throw }
+        Write-Host $_ -ForegroundColor Red
+        $exitCode = 1
+    }
+    finally {
+        $sessionUrl    = $null
+        $sessionFormat = $null
+        $sessionRange  = $null
+        $sessionSingle = $false
+    }
+} while (Confirm-Continue)
 
-New-Item -ItemType Directory -Force -Path $typeDir | Out-Null
-$ytArgs = New-DownloadArgs $isPlaylist $typeDir $archive $height $kbps
-$r = Invoke-YtDlp $ytArgs $Url
-
-Clear-Line
-if ($r.Cancelled) {
-    Write-Host "Cancelled. $($r.Done) completed. Partial files kept; rerun the same command to resume." -ForegroundColor Yellow
-    exit 130
-}
-Write-Host ("Done: {0} downloaded, {1} skipped (already downloaded), {2} failed." -f $r.Done, $have, $r.Errors.Count)
-if ($r.Errors.Count -gt 0) { exit 1 }
+exit $exitCode
