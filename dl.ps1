@@ -33,12 +33,30 @@ $DataDir = Join-Path $HOME '.mediadl'
 New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
 $ConfigPath = Join-Path $DataDir 'config.json'
 
+function Get-DefaultMediaDir([string]$Kind) {
+    if ($IsTermux) {
+        if ($Kind -eq 'mp3') {
+            if (Test-Path "$HOME/storage/music") { return "$HOME/storage/music" }
+            return "$HOME/Music"
+        }
+        if (Test-Path "$HOME/storage/movies") { return "$HOME/storage/movies" }
+        return "$HOME/Videos"
+    }
+    if ($IsWindows) {
+        $special = if ($Kind -eq 'mp3') { [Environment]::GetFolderPath('MyMusic') } else { [Environment]::GetFolderPath('MyVideos') }
+        if ($special) { return $special }
+    }
+    return (Join-Path $HOME ($Kind -eq 'mp3' ? 'Music' : 'Videos'))
+}
+
 if (-not (Test-Path $ConfigPath)) {
-    $defOut = if ($IsTermux) {
-        if (Test-Path "$HOME/storage/downloads") { "$HOME/storage/downloads/media" } else { "$HOME/media" }
-    } else { Join-Path $HOME 'Downloads/media' }
-    [ordered]@{ outDir = $defOut; maxHeight = 1080; mp3Bitrate = 192; jobs = 3 } |
-        ConvertTo-Json | Set-Content -Path $ConfigPath -Encoding utf8
+    [ordered]@{
+        musicDir   = Get-DefaultMediaDir 'mp3'
+        videoDir   = Get-DefaultMediaDir 'mp4'
+        maxHeight  = 1080
+        mp3Bitrate = 192
+        jobs       = 3
+    } | ConvertTo-Json | Set-Content -Path $ConfigPath -Encoding utf8
 }
 $cfg = Get-Content $ConfigPath -Raw | ConvertFrom-Json
 
@@ -430,7 +448,6 @@ function Invoke-YtDlpParallel(
 # ---------- main ----------
 Assert-Tools
 
-$outRoot = Resolve-Dir ($OutDir ? $OutDir : $cfg.outDir)
 $height  = $MaxHeight -ge 0 ? $MaxHeight : [int]$cfg.maxHeight
 $kbps    = $Bitrate -ge 0 ? $Bitrate : [int]$cfg.mp3Bitrate
 $cfgJobs = if ($null -ne $cfg.PSObject.Properties['jobs']) { [int]$cfg.jobs } else { 3 }
@@ -488,7 +505,17 @@ function Invoke-DownloadSession([string]$TargetUrl, [string]$TargetFormat, [stri
     if ($TargetFormat -notin 'mp3', 'mp4') { throw "Unsupported format '$TargetFormat'. Use mp3 or mp4." }
     $script:lastFormat = $TargetFormat
 
-    $typeDir = Join-Path $outRoot $TargetFormat
+    $typeDir = if ($OutDir) {
+        Resolve-Dir $OutDir
+    }
+    elseif ($TargetFormat -eq 'mp3') {
+        $d = if ($null -ne $cfg.PSObject.Properties['musicDir'] -and $cfg.musicDir) { $cfg.musicDir } else { Get-DefaultMediaDir 'mp3' }
+        Resolve-Dir $d
+    }
+    else {
+        $d = if ($null -ne $cfg.PSObject.Properties['videoDir'] -and $cfg.videoDir) { $cfg.videoDir } else { Get-DefaultMediaDir 'mp4' }
+        Resolve-Dir $d
+    }
     $archive = Join-Path $DataDir "archive-$TargetFormat.txt"
 
     Write-Host 'Reading URL...' -ForegroundColor DarkGray
