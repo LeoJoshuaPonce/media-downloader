@@ -77,4 +77,7 @@ Config and download archives are stored in `~/.mediadl/` (`config.json`, `archiv
   ```powershell
   ./dl.ps1 -Url "https://youtu.be/XXXXXXXXXXX" -Format mp3
   ./dl.ps1 -Url "https://www.youtube.com/playlist?list=PL..." -Format mp4 -Metadata -Range 1-5 -Jobs 4
+  ./dl.ps1 -Url "https://youtu.be/XXXXXXXXXXX" -Format mp4 -NoArchive -CookiesFromBrowser chrome
+  ./dl.ps1 -Update
   ```
+  (On Android/Linux/macOS, `python3 ./dl.py` supports the equivalent flags: `--no-archive`, `--cookies`, `--cookies-from-browser`, and `--update`.)

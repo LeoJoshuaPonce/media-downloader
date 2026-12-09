@@ -10,6 +10,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -20,6 +21,12 @@ try:
     HAS_TERMIOS = True
 except ImportError:
     HAS_TERMIOS = False
+
+try:
+    import msvcrt
+    HAS_MSVCRT = True
+except ImportError:
+    HAS_MSVCRT = False
 
 IS_TERMUX = (
     bool(os.environ.get("TERMUX_VERSION"))
@@ -86,7 +93,10 @@ def resolve_dir(p: str) -> Path:
 def confirm_action(message: str, yes_flag: bool = False) -> bool:
     if yes_flag:
         return True
-    ans = input(f"{message} [Y/n] ").strip()
+    try:
+        ans = input(f"{message} [Y/n] ").strip()
+    except EOFError:
+        return False
     return ans == "" or ans.lower().startswith("y")
 
 
@@ -94,8 +104,20 @@ def confirm_continue(yes_flag: bool) -> bool:
     if yes_flag or not sys.stdin.isatty():
         return False
     print()
-    ans = input("Continue downloading? [Y/n] ").strip().lower()
+    try:
+        ans = input("Continue downloading? [Y/n] ").strip().lower()
+    except EOFError:
+        return False
     return ans == "" or ans[0] in ("y", "c")
+
+
+def update_ytdlp() -> int:
+    print("\033[90mUpdating yt-dlp...\033[0m")
+    if IS_TERMUX:
+        return subprocess.run([sys.executable, "-m", "pip", "install", "--upgrade", "yt-dlp"], check=False).returncode
+    if not shutil.which("yt-dlp"):
+        raise RuntimeError("'yt-dlp' was not found. Install it and retry.")
+    return subprocess.run(["yt-dlp", "-U"], check=False).returncode
 
 
 def assert_tools() -> None:
@@ -155,19 +177,38 @@ def format_duration(sec) -> str:
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
 
 
+_WIN_RESERVED = frozenset(
+    {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+)
+
+
 def get_safe_dir_name(name: str) -> str:
     if not name:
         return "Playlist"
-    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip().rstrip(".")
-    return cleaned or "Playlist"
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip().rstrip(". ")
+    if not cleaned:
+        return "Playlist"
+    if cleaned.upper() in _WIN_RESERVED:
+        return f"_{cleaned}"
+    return cleaned
 
 
-def get_preview(target: str, is_single: bool, item_range: str) -> dict:
+def get_preview(
+    target: str,
+    is_single: bool,
+    item_range: str,
+    cookies: str = "",
+    cookies_from_browser: str = "",
+) -> dict:
     cmd = ["yt-dlp", "-J", "--flat-playlist", "--no-warnings"]
     if is_single:
         cmd.append("--no-playlist")
     if item_range:
         cmd.extend(["--playlist-items", item_range])
+    if cookies:
+        cmd.extend(["--cookies", str(resolve_dir(cookies))])
+    if cookies_from_browser:
+        cmd.extend(["--cookies-from-browser", cookies_from_browser])
     cmd.append(target)
     proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
     if proc.returncode != 0:
@@ -187,6 +228,9 @@ def new_download_args(
     item_range: str,
     custom_stem: str = "",
     no_archive: bool = False,
+    temp_dir: Path | None = None,
+    cookies: str = "",
+    cookies_from_browser: str = "",
 ) -> list[str]:
     if custom_stem:
         stem = custom_stem
@@ -199,6 +243,7 @@ def new_download_args(
         "--newline", "--progress", "--no-warnings", "--no-simulate", "--ignore-errors",
         "--windows-filenames",
         "-P", str(type_dir),
+        *(["-P", f"temp:{temp_dir}"] if temp_dir else []),
         "-o", f"{stem}.%(ext)s",
         "--progress-template",
         "download:@@%(info.playlist_index)s|%(info.n_entries)s|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(info.title).60s",
@@ -224,14 +269,19 @@ def new_download_args(
         args.append("--no-playlist")
     if item_range:
         args.extend(["--playlist-items", item_range])
+    if cookies:
+        args.extend(["--cookies", str(resolve_dir(cookies))])
+    if cookies_from_browser:
+        args.extend(["--cookies-from-browser", cookies_from_browser])
     return args
 
 
 class RawKeyReader:
-    """Non-blocking C / Ctrl+C detector on POSIX TTYs."""
+    """Non-blocking C / Ctrl+C detector on POSIX TTYs and Windows consoles."""
 
     def __init__(self) -> None:
         self.fd = sys.stdin.fileno() if sys.stdin.isatty() and HAS_TERMIOS else None
+        self.win_tty = os.name == "nt" and HAS_MSVCRT and sys.stdin.isatty()
         self.old_attrs = None
 
     def __enter__(self):
@@ -245,6 +295,14 @@ class RawKeyReader:
             termios.tcsetattr(self.fd, termios.TCSADRAIN, self.old_attrs)
 
     def cancel_pressed(self) -> bool:
+        if self.win_tty:
+            while msvcrt.kbhit():
+                ch = msvcrt.getch()
+                if ch in (b"c", b"C", b"\x03"):
+                    return True
+                if ch in (b"\x00", b"\xe0") and msvcrt.kbhit():
+                    msvcrt.getch()
+            return False
         if self.fd is None:
             return False
         ready, _, _ = select.select([self.fd], [], [], 0)
@@ -269,6 +327,8 @@ def kill_proc_tree(proc: subprocess.Popen) -> None:
 
 def invoke_ytdlp_sequential(arg_list: list[str], target: str) -> dict:
     st = {"done": 0, "completed": set(), "errors": [], "cancelled": False}
+    last_err = [""]
+    io_lock = threading.Lock()
     proc = subprocess.Popen(
         ["yt-dlp", *arg_list, target],
         stdout=subprocess.PIPE,
@@ -283,10 +343,13 @@ def invoke_ytdlp_sequential(arg_list: list[str], target: str) -> dict:
         assert proc.stderr is not None
         for line in proc.stderr:
             line = line.rstrip("\r\n")
+            if line.strip():
+                last_err[0] = line
             if line.startswith("ERROR:"):
-                st["errors"].append(line)
-                clear_line()
-                print(f"\033[31m{line}\033[0m")
+                with io_lock:
+                    st["errors"].append(line)
+                    clear_line()
+                    print(f"\033[31m{line}\033[0m")
 
     def read_out():
         assert proc.stdout is not None
@@ -298,19 +361,22 @@ def invoke_ytdlp_sequential(arg_list: list[str], target: str) -> dict:
                     continue
                 prefix = f"[{f[0]}/{f[1]}] " if f[0].isdigit() and f[1].isdigit() else ""
                 text = f"{prefix}{f[3].strip()} ETA {f[4].strip()}  {f[5]}"
-                write_bar(parse_pct(f[2]), text)
+                with io_lock:
+                    write_bar(parse_pct(f[2]), text)
             elif line.startswith("##"):
-                clear_line()
-                sys.stdout.write("Processing (ffmpeg): " + line[2:])
-                sys.stdout.flush()
+                with io_lock:
+                    clear_line()
+                    sys.stdout.write("Processing (ffmpeg): " + line[2:])
+                    sys.stdout.flush()
             elif line.startswith("DONE|"):
-                st["done"] += 1
                 parts = line[5:].split("|", 2)
                 done_path = parts[2].strip() if len(parts) == 3 else line[5:].strip()
-                if done_path:
-                    st["completed"].add(os.path.realpath(done_path))
-                clear_line()
-                print(f"\033[32m[OK] {Path(done_path).name}\033[0m")
+                with io_lock:
+                    st["done"] += 1
+                    if done_path:
+                        st["completed"].add(os.path.realpath(done_path))
+                    clear_line()
+                    print(f"\033[32m[OK] {Path(done_path).name}\033[0m")
 
     t_out = threading.Thread(target=read_out, daemon=True)
     t_err = threading.Thread(target=read_err, daemon=True)
@@ -330,10 +396,25 @@ def invoke_ytdlp_sequential(arg_list: list[str], target: str) -> dict:
         st["cancelled"] = True
         kill_proc_tree(proc)
 
-    proc.wait()
+    rc = proc.wait()
     t_out.join(timeout=2)
     t_err.join(timeout=2)
+    if not st["cancelled"] and rc != 0 and not st["errors"]:
+        msg = last_err[0] or f"yt-dlp exited with code {rc}"
+        st["errors"].append(msg)
+        clear_line()
+        print(f"\033[31m{msg}\033[0m")
     return st
+
+
+def format_parallel_status(done: int, total: int, statuses: list[tuple[int, str]], max_w: int) -> str:
+    if max_w < 80:
+        parts = [f"#{idx} {re.sub(r'\s*\([^)]*\)', '', st_text)}" for idx, st_text in statuses]
+        line = f"[{done}/{total}] " + " | ".join(parts)
+    else:
+        parts = [f"#{idx}: {st_text}" for idx, st_text in statuses]
+        line = f"[{done}/{total} done | {len(statuses)} active]  " + " | ".join(parts)
+    return line[:max_w] if len(line) > max_w else line
 
 
 def invoke_ytdlp_parallel(
@@ -347,6 +428,10 @@ def invoke_ytdlp_parallel(
     kbps: int,
     metadata: bool,
     max_jobs: int,
+    temp_dir: Path | None = None,
+    no_archive: bool = False,
+    cookies: str = "",
+    cookies_from_browser: str = "",
 ) -> dict:
     st = {"done": 0, "completed": set(), "errors": [], "cancelled": False}
     lock = threading.Lock()
@@ -356,10 +441,16 @@ def invoke_ytdlp_parallel(
     def spawn_worker(item: dict) -> dict:
         stem = f"{playlist_dir}/{item['index']:03d} - %(title)s [%(id)s]"
         if item["url"]:
-            args = new_download_args(fmt, True, type_dir, archive, height, kbps, metadata, True, "", stem, no_archive=True)
+            args = new_download_args(
+                fmt, True, type_dir, archive, height, kbps, metadata, True, "", stem,
+                no_archive=True, temp_dir=temp_dir, cookies=cookies, cookies_from_browser=cookies_from_browser,
+            )
             tgt = item["url"]
         else:
-            args = new_download_args(fmt, True, type_dir, archive, height, kbps, metadata, False, str(item["index"]), "", no_archive=True)
+            args = new_download_args(
+                fmt, True, type_dir, archive, height, kbps, metadata, False, str(item["index"]), "",
+                no_archive=True, temp_dir=temp_dir, cookies=cookies, cookies_from_browser=cookies_from_browser,
+            )
             tgt = target_url
 
         proc = subprocess.Popen(
@@ -371,7 +462,7 @@ def invoke_ytdlp_parallel(
             errors="replace",
             start_new_session=(os.name == "posix"),
         )
-        w = {"proc": proc, "item": item, "status": "starting"}
+        w = {"proc": proc, "item": item, "status": "starting", "last_err": "", "had_error": False}
 
         def pump_out():
             assert proc.stdout is not None
@@ -396,7 +487,7 @@ def invoke_ytdlp_parallel(
                         st["done"] += 1
                         if done_path:
                             st["completed"].add(os.path.realpath(done_path))
-                        if vid_id:
+                        if vid_id and not no_archive:
                             with archive.open("a", encoding="utf-8") as af:
                                 af.write(f"{ext_key} {vid_id}\n")
                         clear_line()
@@ -406,8 +497,11 @@ def invoke_ytdlp_parallel(
             assert proc.stderr is not None
             for line in proc.stderr:
                 line = line.rstrip("\r\n")
-                if line.startswith("ERROR:"):
-                    with lock:
+                with lock:
+                    if line.strip():
+                        w["last_err"] = line
+                    if line.startswith("ERROR:"):
+                        w["had_error"] = True
                         st["errors"].append(line)
                         clear_line()
                         print(f"\033[31m{line}\033[0m")
@@ -430,6 +524,13 @@ def invoke_ytdlp_parallel(
                     if w["proc"].poll() is not None:
                         w["t_out"].join(timeout=1)
                         w["t_err"].join(timeout=1)
+                        rc = w["proc"].returncode
+                        if not st["cancelled"] and rc != 0 and not w["had_error"]:
+                            msg = w["last_err"] or f"Item #{w['item']['index']} exited with code {rc}"
+                            with lock:
+                                st["errors"].append(msg)
+                                clear_line()
+                                print(f"\033[31m{msg}\033[0m")
                         active.remove(w)
 
                 if keys.cancel_pressed():
@@ -441,13 +542,11 @@ def invoke_ytdlp_parallel(
                 now = time.monotonic()
                 if active and now - last_draw >= 0.15:
                     with lock:
-                        parts = [f"#{w['item']['index']}: {w['status']}" for w in active]
-                        line = f"[{st['done']}/{len(items)} done | {len(active)} active]  " + " | ".join(parts)
-                    max_w = get_line_width()
-                    if len(line) > max_w:
-                        line = line[:max_w]
-                    sys.stdout.write("\r" + line.ljust(max_w))
-                    sys.stdout.flush()
+                        max_w = get_line_width()
+                        statuses = [(w["item"]["index"], w["status"]) for w in active]
+                        line = format_parallel_status(st["done"], len(items), statuses, max_w)
+                        sys.stdout.write("\r" + line.ljust(max_w))
+                        sys.stdout.flush()
                     last_draw = now
                 time.sleep(0.05)
     except KeyboardInterrupt:
@@ -464,50 +563,70 @@ def invoke_ytdlp_parallel(
     return st
 
 
-def snapshot_tree(root: Path) -> tuple[set[str], set[str]]:
-    files: set[str] = set()
-    dirs: set[str] = set()
-    for p in root.rglob("*"):
-        rp = os.path.realpath(p)
-        if p.is_file():
-            files.add(rp)
-        elif p.is_dir():
-            dirs.add(rp)
-    return files, dirs
+def cleanup_temp_dir(temp_dir: Path) -> int:
+    if not temp_dir.exists():
+        return 0
+    partial_count = sum(1 for p in temp_dir.rglob("*") if p.is_file())
+    shutil.rmtree(temp_dir, ignore_errors=True)
+    return partial_count
 
 
-def remove_partial_downloads(root: Path, before_files: set[str], before_dirs: set[str], completed: set[str]) -> int:
-    meta_root = os.path.realpath(root / "_meta")
-    completed_stems = {Path(c).stem for c in completed}
-    deleted = 0
+def load_archive_keys(archive: Path) -> tuple[set[tuple[str, str]], set[str]]:
+    pairs: set[tuple[str, str]] = set()
+    ids: set[str] = set()
+    if archive.exists():
+        for line in archive.read_text(encoding="utf-8").splitlines():
+            parts = line.strip().split()
+            if len(parts) >= 2:
+                pairs.add((parts[0].lower(), parts[1]))
+                ids.add(parts[1])
+    return pairs, ids
 
-    for p in list(root.rglob("*")):
-        if not p.is_file():
-            continue
-        rp = os.path.realpath(p)
-        if rp in before_files or rp in completed:
-            continue
-        if rp.startswith(meta_root):
-            if any(p.name.startswith(stem) for stem in completed_stems):
-                continue
+
+def entry_extractor_key(entry: dict, parent_info: dict) -> str:
+    raw = str(entry.get("ie_key") or entry.get("extractor_key") or "").strip().lower()
+    if not raw and entry is parent_info:
+        raw = str(parent_info.get("extractor_key") or parent_info.get("extractor") or "").strip().lower()
+    return raw
+
+
+_UNAVAILABLE_TITLES = frozenset({"[Private video]", "[Deleted video]", "[Unavailable video]"})
+
+
+def is_entry_unavailable(entry: dict) -> bool:
+    if not entry.get("id"):
+        return True
+    return str(entry.get("title", "")).strip() in _UNAVAILABLE_TITLES
+
+
+def is_entry_known(
+    entry: dict,
+    parent_info: dict,
+    known_pairs: set[tuple[str, str]],
+    known_ids: set[str],
+) -> bool:
+    vid_id = str(entry.get("id", ""))
+    if not vid_id:
+        return False
+    ext_key = entry_extractor_key(entry, parent_info)
+    if ext_key:
+        return (ext_key, vid_id) in known_pairs
+    return vid_id in known_ids
+
+
+def scan_termux_media(paths: set[str], batch_size: int = 50) -> None:
+    if not paths or not IS_TERMUX or not shutil.which("termux-media-scan"):
+        return
+    ordered = sorted(paths)
+    for i in range(0, len(ordered), batch_size):
         try:
-            p.unlink()
-            deleted += 1
-        except OSError:
-            pass
-
-    new_dirs = sorted(
-        (d for d in root.rglob("*") if d.is_dir() and os.path.realpath(d) not in before_dirs),
-        key=lambda d: len(str(d)),
-        reverse=True,
-    )
-    for d in new_dirs:
-        try:
-            if not any(d.iterdir()):
-                d.rmdir()
-        except OSError:
-            pass
-    return deleted
+            subprocess.run(
+                ["termux-media-scan", *ordered[i : i + batch_size]],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            break
 
 
 def run_session(
@@ -523,6 +642,9 @@ def run_session(
     jobs: int,
     yes_flag: bool,
     last_format: list[str],
+    no_archive: bool = False,
+    cookies: str = "",
+    cookies_from_browser: str = "",
 ) -> int:
     if not url:
         url = input("URL: ").strip()
@@ -544,19 +666,15 @@ def run_session(
     archive = DATA_DIR / f"archive-{fmt}.txt"
 
     print("\033[90mReading URL...\033[0m")
-    info = get_preview(url, is_single, item_range)
+    info = get_preview(url, is_single, item_range, cookies=cookies, cookies_from_browser=cookies_from_browser)
     is_playlist = info.get("_type") == "playlist"
     entries = [e for e in (info.get("entries") or [] if is_playlist else [info]) if e]
 
-    known: set[str] = set()
-    if archive.exists():
-        for line in archive.read_text(encoding="utf-8").splitlines():
-            parts = line.strip().split()
-            if len(parts) >= 2:
-                known.add(parts[1])
+    known_pairs, known_ids = (set(), set()) if no_archive else load_archive_keys(archive)
 
-    have = sum(1 for e in entries if str(e.get("id", "")) in known)
-    new_count = len(entries) - have
+    unavailable = sum(1 for e in entries if is_entry_unavailable(e))
+    have = sum(1 for e in entries if not is_entry_unavailable(e) and is_entry_known(e, info, known_pairs, known_ids))
+    new_count = len(entries) - have - unavailable
 
     print()
     kind_label = "Playlist" if is_playlist else "Video"
@@ -565,7 +683,12 @@ def run_session(
     for e in entries:
         if shown >= 10:
             break
-        tag = "[have]" if str(e.get("id", "")) in known else "[new] "
+        if is_entry_unavailable(e):
+            tag = "[skip]"
+        elif is_entry_known(e, info, known_pairs, known_ids):
+            tag = "[have]"
+        else:
+            tag = "[new] "
         print(f"  {tag} {e.get('title', '')}  ({format_duration(e.get('duration'))})")
         shown += 1
     if len(entries) > shown:
@@ -573,7 +696,8 @@ def run_session(
 
     q = f"mp3 {kbps}k" if fmt == "mp3" else (f"mp4 up to {height}p" if height > 0 else "mp4 best")
     jobs_note = f" | parallel: {jobs}" if is_playlist and new_count > 1 and jobs > 1 else ""
-    print(f"\n{new_count} new, {have} already downloaded | {q} | metadata: {'yes' if metadata else 'no'}{jobs_note}")
+    unavail_note = f", {unavailable} unavailable" if unavailable else ""
+    print(f"\n{new_count} new, {have} already downloaded{unavail_note} | {q} | metadata: {'yes' if metadata else 'no'}{jobs_note}")
     print(f"Saving to: {type_dir}\n")
 
     if IS_TERMUX and os.path.realpath(type_dir).startswith("/data/data/com.termux/"):
@@ -588,40 +712,49 @@ def run_session(
         return 0
 
     type_dir.mkdir(parents=True, exist_ok=True)
-    before_files, before_dirs = snapshot_tree(type_dir)
+    temp_dir = Path(tempfile.mkdtemp(prefix=".mediadl-tmp-", dir=type_dir))
+    pl_dir = get_safe_dir_name(str(info.get("title", ""))) if is_playlist else ""
+    try:
+        if is_playlist and new_count > 1 and jobs > 1:
+            seen_keys: set[tuple[str, str]] = set()
+            to_download: list[dict] = []
+            for idx_fallback, e in enumerate(entries, start=1):
+                if is_entry_unavailable(e):
+                    continue
+                vid_id = str(e.get("id", ""))
+                ext_key = entry_extractor_key(e, info)
+                dedup_key = (ext_key, vid_id)
+                if is_entry_known(e, info, known_pairs, known_ids) or (vid_id and dedup_key in seen_keys):
+                    continue
+                if vid_id:
+                    seen_keys.add(dedup_key)
+                p_idx = e.get("playlist_index")
+                idx = int(p_idx) if p_idx is not None else idx_fallback
+                w_url = e.get("webpage_url") or e.get("url") or ""
+                item_url = w_url if re.match(r"^https?://", str(w_url)) else ""
+                to_download.append({"index": idx, "id": vid_id, "title": e.get("title", ""), "url": item_url})
 
-    if is_playlist and new_count > 1 and jobs > 1:
-        seen_ids: set[str] = set()
-        to_download: list[dict] = []
-        for idx_fallback, e in enumerate(entries, start=1):
-            vid_id = str(e.get("id", ""))
-            if vid_id in known or (vid_id and vid_id in seen_ids):
-                continue
-            if vid_id:
-                seen_ids.add(vid_id)
-            p_idx = e.get("playlist_index")
-            idx = int(p_idx) if p_idx is not None else idx_fallback
-            w_url = e.get("webpage_url") or e.get("url") or ""
-            item_url = w_url if re.match(r"^https?://", str(w_url)) else ""
-            to_download.append({"index": idx, "id": vid_id, "title": e.get("title", ""), "url": item_url})
+            res = invoke_ytdlp_parallel(
+                to_download, pl_dir, url, fmt, type_dir, archive, height, kbps, metadata, jobs,
+                temp_dir=temp_dir, no_archive=no_archive, cookies=cookies, cookies_from_browser=cookies_from_browser,
+            )
+        else:
+            seq_stem = f"{pl_dir}/%(playlist_index)03d - %(title)s [%(id)s]" if is_playlist else ""
+            yt_args = new_download_args(
+                fmt, is_playlist, type_dir, archive, height, kbps, metadata, is_single, item_range, seq_stem,
+                no_archive=no_archive, temp_dir=temp_dir, cookies=cookies, cookies_from_browser=cookies_from_browser,
+            )
+            res = invoke_ytdlp_sequential(yt_args, url)
 
-        pl_dir = get_safe_dir_name(str(info.get("title", "")))
-        res = invoke_ytdlp_parallel(to_download, pl_dir, url, fmt, type_dir, archive, height, kbps, metadata, jobs)
-    else:
-        yt_args = new_download_args(fmt, is_playlist, type_dir, archive, height, kbps, metadata, is_single, item_range)
-        res = invoke_ytdlp_sequential(yt_args, url)
+        clear_line()
+        if res["cancelled"]:
+            deleted = cleanup_temp_dir(temp_dir)
+            print(f"\033[33mCancelled. {res['done']} completed. Deleted {deleted} partial file(s).\033[0m")
+            return 130
+    finally:
+        cleanup_temp_dir(temp_dir)
 
-    clear_line()
-    if res["cancelled"]:
-        deleted = remove_partial_downloads(type_dir, before_files, before_dirs, res["completed"])
-        print(f"\033[33mCancelled. {res['done']} completed. Deleted {deleted} partial file(s).\033[0m")
-        return 130
-
-    if res["completed"] and IS_TERMUX and shutil.which("termux-media-scan"):
-        try:
-            subprocess.run(["termux-media-scan", *sorted(res["completed"])], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except Exception:
-            pass
+    scan_termux_media(res["completed"])
 
     print(f"Done: {res['done']} downloaded, {have} skipped (already downloaded), {len(res['errors'])} failed.")
     return 1 if res["errors"] else 0
@@ -638,8 +771,15 @@ def main() -> int:
     parser.add_argument("--bitrate", type=int, default=-1)
     parser.add_argument("--out-dir", "-o", default="")
     parser.add_argument("--jobs", "-j", type=int, default=-1)
+    parser.add_argument("--no-archive", action="store_true")
+    parser.add_argument("--cookies", default="")
+    parser.add_argument("--cookies-from-browser", default="")
     parser.add_argument("--yes", "-y", action="store_true")
+    parser.add_argument("--update", "-U", action="store_true")
     args = parser.parse_args()
+
+    if args.update:
+        return update_ytdlp()
 
     cfg = load_config()
     assert_tools()
@@ -648,6 +788,8 @@ def main() -> int:
     kbps = args.bitrate if args.bitrate >= 0 else int(cfg.get("mp3Bitrate", 192))
     cfg_jobs = int(cfg.get("jobs", 3))
     jobs = max(1, min(8, args.jobs if args.jobs > 0 else cfg_jobs))
+    cookies = args.cookies or str(cfg.get("cookies", "") or "")
+    cookies_browser = args.cookies_from_browser or str(cfg.get("cookiesFromBrowser", "") or "")
 
     session_url = args.url
     session_fmt = args.format
@@ -671,7 +813,13 @@ def main() -> int:
                 jobs,
                 args.yes,
                 last_format,
+                no_archive=args.no_archive,
+                cookies=cookies,
+                cookies_from_browser=cookies_browser,
             )
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
         except Exception as exc:
             if args.yes or not sys.stdin.isatty():
                 raise
