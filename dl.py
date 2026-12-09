@@ -26,13 +26,24 @@ DATA_DIR = Path.home() / ".mediadl"
 CONFIG_PATH = DATA_DIR / "config.json"
 
 
+def get_shared_termux_dir(kind: str) -> Path | None:
+    candidates = (
+        [Path.home() / "storage" / "music", Path("/storage/emulated/0/Music")]
+        if kind == "mp3"
+        else [Path.home() / "storage" / "movies", Path("/storage/emulated/0/Movies")]
+    )
+    for c in candidates:
+        if c.exists() and os.access(c, os.W_OK):
+            return c
+    return None
+
+
 def get_default_media_dir(kind: str) -> str:
     if IS_TERMUX:
-        if kind == "mp3":
-            p = Path.home() / "storage" / "music"
-            return str(p if p.exists() else Path.home() / "Music")
-        p = Path.home() / "storage" / "movies"
-        return str(p if p.exists() else Path.home() / "Videos")
+        shared = get_shared_termux_dir(kind)
+        if shared:
+            return str(shared)
+        return str(Path.home() / ("Music" if kind == "mp3" else "Videos"))
     return str(Path.home() / ("Music" if kind == "mp3" else "Videos"))
 
 
@@ -48,7 +59,20 @@ def load_config() -> dict:
         }
         CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
         return cfg
-    return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+
+    cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    if IS_TERMUX:
+        changed = False
+        for key, kind in (("musicDir", "mp3"), ("videoDir", "mp4")):
+            cur = str(cfg.get(key, ""))
+            if not cur or cur.startswith("/data/data/com.termux/"):
+                shared = get_shared_termux_dir(kind)
+                if shared:
+                    cfg[key] = str(shared)
+                    changed = True
+        if changed:
+            CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    return cfg
 
 
 def resolve_dir(p: str) -> Path:
@@ -548,6 +572,10 @@ def run_session(
     print(f"\n{new_count} new, {have} already downloaded | {q} | metadata: {'yes' if metadata else 'no'}{jobs_note}")
     print(f"Saving to: {type_dir}\n")
 
+    if IS_TERMUX and str(type_dir).startswith("/data/data/com.termux/"):
+        print("\033[33mWarning: Shared storage not linked; saving inside Termux private folder (apps won't scan it).\033[0m")
+        print("\033[33mRun 'termux-setup-storage' in Termux and grant permission to save to Android Music/Movies.\033[0m\n")
+
     if new_count == 0:
         print("Nothing to download.")
         return 0
@@ -584,6 +612,12 @@ def run_session(
         deleted = remove_partial_downloads(type_dir, before_files, before_dirs, res["completed"])
         print(f"\033[33mCancelled. {res['done']} completed. Deleted {deleted} partial file(s).\033[0m")
         return 130
+
+    if res["completed"] and IS_TERMUX and shutil.which("termux-media-scan"):
+        try:
+            subprocess.run(["termux-media-scan", *sorted(res["completed"])], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
+            pass
 
     print(f"Done: {res['done']} downloaded, {have} skipped (already downloaded), {len(res['errors'])} failed.")
     return 1 if res["errors"] else 0
