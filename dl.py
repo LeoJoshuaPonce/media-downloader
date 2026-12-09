@@ -576,7 +576,7 @@ def run_session(
     print(f"\n{new_count} new, {have} already downloaded | {q} | metadata: {'yes' if metadata else 'no'}{jobs_note}")
     print(f"Saving to: {type_dir}\n")
 
-    if IS_TERMUX and str(type_dir).startswith("/data/data/com.termux/"):
+    if IS_TERMUX and os.path.realpath(type_dir).startswith("/data/data/com.termux/"):
         print("\033[33mWarning: Shared storage not linked; saving inside Termux private folder (apps won't scan it).\033[0m")
         print("\033[33mRun 'termux-setup-storage' in Termux and grant permission to save to Android Music/Movies.\033[0m\n")
 
