@@ -21,20 +21,24 @@ try:
 except ImportError:
     HAS_TERMIOS = False
 
-IS_TERMUX = sys.platform.startswith("linux") and Path("/data/data/com.termux").exists()
+IS_TERMUX = (
+    bool(os.environ.get("TERMUX_VERSION"))
+    or str(Path.home()).startswith("/data/data/com.termux")
+    or Path("/data/data/com.termux").exists()
+)
 DATA_DIR = Path.home() / ".mediadl"
 CONFIG_PATH = DATA_DIR / "config.json"
 
 
 def get_shared_termux_dir(kind: str) -> Path | None:
-    candidates = (
-        [Path.home() / "storage" / "music", Path("/storage/emulated/0/Music")]
-        if kind == "mp3"
-        else [Path.home() / "storage" / "movies", Path("/storage/emulated/0/Movies")]
-    )
-    for c in candidates:
+    sub = "Music" if kind == "mp3" else "Movies"
+    link_name = "music" if kind == "mp3" else "movies"
+    for c in (Path.home() / "storage" / link_name, Path("/storage/emulated/0") / sub):
         if c.exists() and os.access(c, os.W_OK):
             return c
+    for base in (Path.home() / "storage" / "shared", Path("/storage/emulated/0")):
+        if base.exists() and os.access(base, os.W_OK):
+            return base / sub
     return None
 
 
