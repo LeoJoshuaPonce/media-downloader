@@ -186,9 +186,9 @@ function New-DownloadArgs([string]$Fmt, [bool]$IsPlaylist, [string]$TypeDir, [st
         $a += @('-f', 'bv*+ba/b', '-S', $sort, '--merge-output-format', 'mp4')
     }
 
+    $a += @('--embed-metadata', '--embed-thumbnail', '--convert-thumbnails', 'jpg')
     if ($Metadata) {
-        $a += @('--embed-metadata', '--embed-thumbnail', '--convert-thumbnails', 'jpg',
-                '--write-info-json', '--write-description',
+        $a += @('--write-info-json', '--write-description',
                 '-o', "infojson:_meta/$stem", '-o', "description:_meta/$stem")
     }
     if ($IsSingle) { $a += '--no-playlist' }

@@ -214,9 +214,9 @@ def new_download_args(
         sort_expr = f"res:{height},ext:mp4:m4a" if height > 0 else "ext:mp4:m4a"
         args.extend(["-f", "bv*+ba/b", "-S", sort_expr, "--merge-output-format", "mp4"])
 
+    args.extend(["--embed-metadata", "--embed-thumbnail", "--convert-thumbnails", "jpg"])
     if metadata:
         args.extend([
-            "--embed-metadata", "--embed-thumbnail", "--convert-thumbnails", "jpg",
             "--write-info-json", "--write-description",
             "-o", f"infojson:_meta/{stem}", "-o", f"description:_meta/{stem}",
         ])
