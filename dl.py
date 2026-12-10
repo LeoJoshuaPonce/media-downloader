@@ -2,6 +2,7 @@
 """Media downloader (yt-dlp + ffmpeg) for Termux (Android) and Unix/Windows."""
 
 import argparse
+from collections import deque
 import json
 import os
 import re
@@ -58,20 +59,41 @@ def get_default_media_dir(kind: str) -> str:
     return str(Path.home() / ("Music" if kind == "mp3" else "Videos"))
 
 
+def write_config(cfg: dict) -> None:
+    CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    if os.name == "posix":
+        try:
+            os.chmod(CONFIG_PATH, 0o600)
+        except OSError:
+            pass
+
+
+def default_config() -> dict:
+    return {
+        "musicDir": get_default_media_dir("mp3"),
+        "videoDir": get_default_media_dir("mp4"),
+        "maxHeight": 1080,
+        "mp3Bitrate": 192,
+        "jobs": 3,
+    }
+
+
 def load_config() -> dict:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
+    defaults = default_config()
     if not CONFIG_PATH.exists():
-        cfg = {
-            "musicDir": get_default_media_dir("mp3"),
-            "videoDir": get_default_media_dir("mp4"),
-            "maxHeight": 1080,
-            "mp3Bitrate": 192,
-            "jobs": 3,
-        }
-        CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
-        return cfg
+        write_config(defaults)
+        return defaults
 
-    cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    try:
+        loaded = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        if not isinstance(loaded, dict):
+            raise ValueError("Config root must be a JSON object.")
+    except (OSError, ValueError) as exc:
+        print(f"\033[33mWarning: Could not read {CONFIG_PATH} ({exc}); using defaults.\033[0m")
+        return defaults
+
+    cfg = {**defaults, **loaded}
     if IS_TERMUX:
         changed = False
         for key, kind in (("musicDir", "mp3"), ("videoDir", "mp4")):
@@ -82,8 +104,15 @@ def load_config() -> dict:
                     cfg[key] = str(shared)
                     changed = True
         if changed:
-            CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+            write_config(cfg)
     return cfg
+
+
+def parse_int_setting(value, default: int) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
 
 
 def resolve_dir(p: str) -> Path:
@@ -108,7 +137,7 @@ def confirm_continue(yes_flag: bool) -> bool:
         ans = input("Continue downloading? [Y/n] ").strip().lower()
     except EOFError:
         return False
-    return ans == "" or ans[0] in ("y", "c")
+    return ans == "" or ans.startswith("y")
 
 
 def update_ytdlp() -> int:
@@ -136,12 +165,21 @@ def assert_tools() -> None:
             raise RuntimeError(f"'{tool}' still not found after install.")
 
 
+_WIDTH_CACHE = [0.0, 79]
+
+
 def get_line_width() -> int:
+    now = time.monotonic()
+    if now - _WIDTH_CACHE[0] < 0.5:
+        return _WIDTH_CACHE[1]
     try:
         cols = shutil.get_terminal_size((80, 24)).columns - 1
-        return 79 if cols < 20 else cols
+        w = 79 if cols < 20 else cols
     except Exception:
-        return 79
+        w = 79
+    _WIDTH_CACHE[0] = now
+    _WIDTH_CACHE[1] = w
+    return w
 
 
 def clear_line() -> None:
@@ -182,14 +220,29 @@ _WIN_RESERVED = frozenset(
 )
 
 
+_SAFE_DIR_TRANS = str.maketrans(
+    {ch: "_" for ch in '<>:"/\\|?*' + "".join(chr(c) for c in range(32))}
+)
+
+
 def get_safe_dir_name(name: str) -> str:
     if not name:
         return "Playlist"
-    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip().rstrip(". ")
+    cleaned = name.translate(_SAFE_DIR_TRANS).strip().rstrip(". ")
     if not cleaned:
         return "Playlist"
     if cleaned.upper() in _WIN_RESERVED:
         return f"_{cleaned}"
+    return cleaned
+
+
+def validate_url(url: str) -> str:
+    cleaned = (url or "").strip()
+    if not cleaned:
+        raise ValueError("A URL is required.")
+    low8 = cleaned[:8].lower()
+    if cleaned[0] == "-" or not (low8.startswith("http://") or low8.startswith("https://")):
+        raise ValueError(f"Invalid URL '{cleaned}'. Expected an http:// or https:// URL.")
     return cleaned
 
 
@@ -200,6 +253,7 @@ def get_preview(
     cookies: str = "",
     cookies_from_browser: str = "",
 ) -> dict:
+    target = validate_url(target)
     cmd = ["yt-dlp", "-J", "--flat-playlist", "--no-warnings"]
     if is_single:
         cmd.append("--no-playlist")
@@ -209,7 +263,7 @@ def get_preview(
         cmd.extend(["--cookies", str(resolve_dir(cookies))])
     if cookies_from_browser:
         cmd.extend(["--cookies-from-browser", cookies_from_browser])
-    cmd.append(target)
+    cmd.extend(["--", target])
     proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
     if proc.returncode != 0:
         raise RuntimeError(f"Could not read URL:\n{proc.stderr.strip()}")
@@ -325,12 +379,10 @@ def kill_proc_tree(proc: subprocess.Popen) -> None:
             pass
 
 
-def invoke_ytdlp_sequential(arg_list: list[str], target: str) -> dict:
-    st = {"done": 0, "completed": set(), "errors": [], "cancelled": False}
-    last_err = [""]
-    io_lock = threading.Lock()
-    proc = subprocess.Popen(
-        ["yt-dlp", *arg_list, target],
+def spawn_ytdlp_proc(arg_list: list[str], target: str) -> subprocess.Popen:
+    target = validate_url(target)
+    return subprocess.Popen(
+        ["yt-dlp", *arg_list, "--", target],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -338,6 +390,21 @@ def invoke_ytdlp_sequential(arg_list: list[str], target: str) -> dict:
         errors="replace",
         start_new_session=(os.name == "posix"),
     )
+
+
+def parse_done_line(line: str, fallback_id: str = "") -> tuple[str, str, str]:
+    payload = line[5:]
+    parts = payload.split("|", 2)
+    if len(parts) == 3:
+        return parts[0].strip().lower(), parts[1].strip(), parts[2].strip()
+    return "youtube", fallback_id, payload.strip()
+
+
+def invoke_ytdlp_sequential(arg_list: list[str], target: str) -> dict:
+    st = {"done": 0, "completed": set(), "errors": [], "cancelled": False}
+    last_err = [""]
+    io_lock = threading.Lock()
+    proc = spawn_ytdlp_proc(arg_list, target)
 
     def read_err():
         assert proc.stderr is not None
@@ -369,8 +436,7 @@ def invoke_ytdlp_sequential(arg_list: list[str], target: str) -> dict:
                     sys.stdout.write("Processing (ffmpeg): " + line[2:])
                     sys.stdout.flush()
             elif line.startswith("DONE|"):
-                parts = line[5:].split("|", 2)
-                done_path = parts[2].strip() if len(parts) == 3 else line[5:].strip()
+                _, _, done_path = parse_done_line(line)
                 with io_lock:
                     st["done"] += 1
                     if done_path:
@@ -409,7 +475,7 @@ def invoke_ytdlp_sequential(arg_list: list[str], target: str) -> dict:
 
 def format_parallel_status(done: int, total: int, statuses: list[tuple[int, str]], max_w: int) -> str:
     if max_w < 80:
-        parts = [f"#{idx} {re.sub(r'\s*\([^)]*\)', '', st_text)}" for idx, st_text in statuses]
+        parts = [f"#{idx} {st_text.split(' (', 1)[0]}" for idx, st_text in statuses]
         line = f"[{done}/{total}] " + " | ".join(parts)
     else:
         parts = [f"#{idx}: {st_text}" for idx, st_text in statuses]
@@ -435,8 +501,9 @@ def invoke_ytdlp_parallel(
 ) -> dict:
     st = {"done": 0, "completed": set(), "errors": [], "cancelled": False}
     lock = threading.Lock()
-    pending = list(items)
+    pending = deque(items)
     active: list[dict] = []
+    archive_fp = None if no_archive else archive.open("a", encoding="utf-8")
 
     def spawn_worker(item: dict) -> dict:
         stem = f"{playlist_dir}/{item['index']:03d} - %(title)s [%(id)s]"
@@ -453,15 +520,8 @@ def invoke_ytdlp_parallel(
             )
             tgt = target_url
 
-        proc = subprocess.Popen(
-            ["yt-dlp", *args, tgt],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            start_new_session=(os.name == "posix"),
-        )
+        tgt = validate_url(tgt)
+        proc = spawn_ytdlp_proc(args, tgt)
         w = {"proc": proc, "item": item, "status": "starting", "last_err": "", "had_error": False}
 
         def pump_out():
@@ -479,17 +539,14 @@ def invoke_ytdlp_parallel(
                     with lock:
                         w["status"] = "ffmpeg"
                 elif line.startswith("DONE|"):
-                    parts = line[5:].split("|", 2)
-                    ext_key = parts[0].strip().lower() if len(parts) == 3 else "youtube"
-                    vid_id = parts[1].strip() if len(parts) == 3 else item["id"]
-                    done_path = parts[2].strip() if len(parts) == 3 else line[5:].strip()
+                    ext_key, vid_id, done_path = parse_done_line(line, item["id"])
                     with lock:
                         st["done"] += 1
                         if done_path:
                             st["completed"].add(os.path.realpath(done_path))
-                        if vid_id and not no_archive:
-                            with archive.open("a", encoding="utf-8") as af:
-                                af.write(f"{ext_key} {vid_id}\n")
+                        if vid_id and archive_fp is not None:
+                            archive_fp.write(f"{ext_key} {vid_id}\n")
+                            archive_fp.flush()
                         clear_line()
                         print(f"\033[32m[OK] {Path(done_path).name}\033[0m")
 
@@ -518,10 +575,12 @@ def invoke_ytdlp_parallel(
         with RawKeyReader() as keys:
             while pending or active:
                 while len(active) < max_jobs and pending and not st["cancelled"]:
-                    active.append(spawn_worker(pending.pop(0)))
+                    active.append(spawn_worker(pending.popleft()))
 
+                finished_any = False
                 for w in list(active):
                     if w["proc"].poll() is not None:
+                        finished_any = True
                         w["t_out"].join(timeout=1)
                         w["t_err"].join(timeout=1)
                         rc = w["proc"].returncode
@@ -548,7 +607,8 @@ def invoke_ytdlp_parallel(
                         sys.stdout.write("\r" + line.ljust(max_w))
                         sys.stdout.flush()
                     last_draw = now
-                time.sleep(0.05)
+                if not finished_any and (active or pending):
+                    time.sleep(0.01)
     except KeyboardInterrupt:
         st["cancelled"] = True
         for w in active:
@@ -560,14 +620,34 @@ def invoke_ytdlp_parallel(
             w["proc"].wait()
             w["t_out"].join(timeout=1)
             w["t_err"].join(timeout=1)
+        if archive_fp is not None:
+            archive_fp.close()
     return st
 
 
 def cleanup_temp_dir(temp_dir: Path) -> int:
     if not temp_dir.exists():
         return 0
-    partial_count = sum(1 for p in temp_dir.rglob("*") if p.is_file())
-    shutil.rmtree(temp_dir, ignore_errors=True)
+    partial_count = 0
+
+    def _remove_tree(path: Path) -> None:
+        nonlocal partial_count
+        try:
+            with os.scandir(path) as it:
+                for entry in it:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            _remove_tree(Path(entry.path))
+                        else:
+                            partial_count += 1
+                            os.unlink(entry.path)
+                    except OSError:
+                        pass
+            os.rmdir(path)
+        except OSError:
+            pass
+
+    _remove_tree(temp_dir)
     return partial_count
 
 
@@ -576,7 +656,7 @@ def load_archive_keys(archive: Path) -> tuple[set[tuple[str, str]], set[str]]:
     ids: set[str] = set()
     if archive.exists():
         for line in archive.read_text(encoding="utf-8").splitlines():
-            parts = line.strip().split()
+            parts = line.split()
             if len(parts) >= 2:
                 pairs.add((parts[0].lower(), parts[1]))
                 ids.add(parts[1])
@@ -648,8 +728,7 @@ def run_session(
 ) -> int:
     if not url:
         url = input("URL: ").strip()
-    if not url:
-        raise ValueError("A URL is required.")
+    url = validate_url(url)
     if not fmt:
         f = input(f"Format (mp3/mp4) [{last_format[0]}]: ").strip().lower()
         fmt = f or last_format[0]
@@ -672,25 +751,44 @@ def run_session(
 
     known_pairs, known_ids = (set(), set()) if no_archive else load_archive_keys(archive)
 
-    unavailable = sum(1 for e in entries if is_entry_unavailable(e))
-    have = sum(1 for e in entries if not is_entry_unavailable(e) and is_entry_known(e, info, known_pairs, known_ids))
+    unavailable = 0
+    have = 0
+    preview_tags: list[str] = []
+    seen_keys: set[tuple[str, str]] = set()
+    to_download: list[dict] = []
+    for idx_fallback, e in enumerate(entries, start=1):
+        if is_entry_unavailable(e):
+            unavailable += 1
+            preview_tags.append("[skip]")
+            continue
+        if is_entry_known(e, info, known_pairs, known_ids):
+            have += 1
+            preview_tags.append("[have]")
+            continue
+        preview_tags.append("[new] ")
+        vid_id = str(e.get("id", ""))
+        ext_key = entry_extractor_key(e, info)
+        dedup_key = (ext_key, vid_id)
+        if vid_id and dedup_key in seen_keys:
+            continue
+        if vid_id:
+            seen_keys.add(dedup_key)
+        p_idx = e.get("playlist_index")
+        idx = int(p_idx) if p_idx is not None else idx_fallback
+        w_url = e.get("webpage_url") or e.get("url") or ""
+        w_str = str(w_url)
+        w_low8 = w_str[:8].lower()
+        item_url = w_str if (w_low8.startswith("http://") or w_low8.startswith("https://")) else ""
+        to_download.append({"index": idx, "id": vid_id, "title": e.get("title", ""), "url": item_url})
+
     new_count = len(entries) - have - unavailable
 
     print()
     kind_label = "Playlist" if is_playlist else "Video"
     print(f"\033[36m{kind_label}: {info.get('title', '')}\033[0m")
-    shown = 0
-    for e in entries:
-        if shown >= 10:
-            break
-        if is_entry_unavailable(e):
-            tag = "[skip]"
-        elif is_entry_known(e, info, known_pairs, known_ids):
-            tag = "[have]"
-        else:
-            tag = "[new] "
+    shown = min(10, len(entries))
+    for e, tag in zip(entries[:shown], preview_tags[:shown]):
         print(f"  {tag} {e.get('title', '')}  ({format_duration(e.get('duration'))})")
-        shown += 1
     if len(entries) > shown:
         print(f"  ... and {len(entries) - shown} more")
 
@@ -716,24 +814,6 @@ def run_session(
     pl_dir = get_safe_dir_name(str(info.get("title", ""))) if is_playlist else ""
     try:
         if is_playlist and new_count > 1 and jobs > 1:
-            seen_keys: set[tuple[str, str]] = set()
-            to_download: list[dict] = []
-            for idx_fallback, e in enumerate(entries, start=1):
-                if is_entry_unavailable(e):
-                    continue
-                vid_id = str(e.get("id", ""))
-                ext_key = entry_extractor_key(e, info)
-                dedup_key = (ext_key, vid_id)
-                if is_entry_known(e, info, known_pairs, known_ids) or (vid_id and dedup_key in seen_keys):
-                    continue
-                if vid_id:
-                    seen_keys.add(dedup_key)
-                p_idx = e.get("playlist_index")
-                idx = int(p_idx) if p_idx is not None else idx_fallback
-                w_url = e.get("webpage_url") or e.get("url") or ""
-                item_url = w_url if re.match(r"^https?://", str(w_url)) else ""
-                to_download.append({"index": idx, "id": vid_id, "title": e.get("title", ""), "url": item_url})
-
             res = invoke_ytdlp_parallel(
                 to_download, pl_dir, url, fmt, type_dir, archive, height, kbps, metadata, jobs,
                 temp_dir=temp_dir, no_archive=no_archive, cookies=cookies, cookies_from_browser=cookies_from_browser,
@@ -778,15 +858,25 @@ def main() -> int:
     parser.add_argument("--update", "-U", action="store_true")
     args = parser.parse_args()
 
-    if args.update:
-        return update_ytdlp()
+    try:
+        if args.update:
+            return update_ytdlp()
 
-    cfg = load_config()
-    assert_tools()
+        cfg = load_config()
+        assert_tools()
+    except Exception as exc:
+        if args.yes or not sys.stdin.isatty():
+            raise
+        print(f"\033[31m{exc}\033[0m")
+        try:
+            input("Press Enter to exit...")
+        except EOFError:
+            pass
+        return 1
 
-    height = args.max_height if args.max_height >= 0 else int(cfg.get("maxHeight", 1080))
-    kbps = args.bitrate if args.bitrate >= 0 else int(cfg.get("mp3Bitrate", 192))
-    cfg_jobs = int(cfg.get("jobs", 3))
+    height = args.max_height if args.max_height >= 0 else parse_int_setting(cfg.get("maxHeight"), 1080)
+    kbps = args.bitrate if args.bitrate >= 0 else parse_int_setting(cfg.get("mp3Bitrate"), 192)
+    cfg_jobs = parse_int_setting(cfg.get("jobs"), 3)
     jobs = max(1, min(8, args.jobs if args.jobs > 0 else cfg_jobs))
     cookies = args.cookies or str(cfg.get("cookies", "") or "")
     cookies_browser = args.cookies_from_browser or str(cfg.get("cookiesFromBrowser", "") or "")

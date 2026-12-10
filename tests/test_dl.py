@@ -173,5 +173,62 @@ class TestP3Features(unittest.TestCase):
         run_mock.assert_called_once_with(["yt-dlp", "-U"], check=False)
 
 
+class TestSecurityAndHardening(unittest.TestCase):
+    def test_validate_url(self):
+        self.assertEqual(dl.validate_url("  https://youtu.be/abc  "), "https://youtu.be/abc")
+        self.assertEqual(dl.validate_url("http://example.com/v"), "http://example.com/v")
+        for bad in ("", "   ", "--exec=calc", "-v", "file:///etc/passwd", "javascript:alert(1)"):
+            with self.assertRaises(ValueError):
+                dl.validate_url(bad)
+
+    def test_double_dash_before_url(self):
+        fake = FakeProc(returncode=0)
+        with mock.patch.object(subprocess, "Popen", return_value=fake) as popen_mock:
+            dl.invoke_ytdlp_sequential(["--no-warnings"], "https://example.com/v")
+        cmd = popen_mock.call_args.args[0]
+        self.assertEqual(cmd[-2:], ["--", "https://example.com/v"])
+
+        with mock.patch.object(subprocess, "run", return_value=mock.Mock(returncode=0, stdout="{}", stderr="")) as run_mock:
+            dl.get_preview("https://example.com/v", False, "")
+        rcmd = run_mock.call_args.args[0]
+        self.assertEqual(rcmd[-2:], ["--", "https://example.com/v"])
+
+    def test_load_config_malformed_and_int_settings(self):
+        with tempfile.TemporaryDirectory() as td:
+            data_dir = Path(td)
+            cfg_path = data_dir / "config.json"
+            cfg_path.write_text("{not valid json", encoding="utf-8")
+            with mock.patch.object(dl, "DATA_DIR", data_dir), \
+                 mock.patch.object(dl, "CONFIG_PATH", cfg_path), \
+                 mock.patch.object(dl, "IS_TERMUX", False):
+                cfg = dl.load_config()
+            self.assertEqual(cfg["maxHeight"], 1080)
+            self.assertEqual(cfg["mp3Bitrate"], 192)
+            self.assertEqual(cfg["jobs"], 3)
+
+        self.assertEqual(dl.parse_int_setting("720", 1080), 720)
+        self.assertEqual(dl.parse_int_setting("bad", 1080), 1080)
+        self.assertEqual(dl.parse_int_setting(None, 3), 3)
+
+    def test_confirm_continue_rejects_c(self):
+        with mock.patch.object(sys.stdin, "isatty", return_value=True):
+            for ans in ("c", "cancel", "n", "no"):
+                with mock.patch("builtins.input", return_value=ans):
+                    self.assertFalse(dl.confirm_continue(False))
+            for ans in ("", "y", "yes"):
+                with mock.patch("builtins.input", return_value=ans):
+                    self.assertTrue(dl.confirm_continue(False))
+
+    def test_parse_done_line(self):
+        self.assertEqual(
+            dl.parse_done_line("DONE|Youtube|abc123|/tmp/song.mp3"),
+            ("youtube", "abc123", "/tmp/song.mp3"),
+        )
+        self.assertEqual(
+            dl.parse_done_line("DONE|/tmp/a|b.mp3", fallback_id="xyz"),
+            ("youtube", "xyz", "/tmp/a|b.mp3"),
+        )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

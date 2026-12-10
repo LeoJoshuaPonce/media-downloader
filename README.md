@@ -80,4 +80,4 @@ Config and download archives are stored in `~/.mediadl/` (`config.json`, `archiv
   ./dl.ps1 -Url "https://youtu.be/XXXXXXXXXXX" -Format mp4 -NoArchive -CookiesFromBrowser chrome
   ./dl.ps1 -Update
   ```
-  (On Android/Linux/macOS, `python3 ./dl.py` supports the equivalent flags: `--no-archive`, `--cookies`, `--cookies-from-browser`, and `--update`.)
+  (On Android/Linux/macOS, `python3 ./dl.py` supports the equivalent flags: `--url`, `--format`, `--metadata`, `--single`, `--range`, `--max-height`, `--bitrate`, `--out-dir`, `--jobs`, `--no-archive`, `--cookies`, `--cookies-from-browser`, `--yes`, and `--update`.)
